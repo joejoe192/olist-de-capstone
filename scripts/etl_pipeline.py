@@ -1,5 +1,5 @@
 """
-etl_pipeline.py · Capstone ETL in pure Python (pandas) · 3 steps for Airflow
+etl_pipeline.py · Capstone ETL in pure Python (pandas) · 6 steps for Airflow
 =====================================================================
 Extract the Olist CSV files, transform and check them with pandas, load staging,
 then build the star schema (dims + fact) FROM STAGING, incrementally.
@@ -12,16 +12,19 @@ then build the star schema (dims + fact) FROM STAGING, incrementally.
                                     items of a quarantined order too · > 1% bad -> stop
                    LOAD             staging.orders, staging.order_items,
                                     staging.customers / products / sellers   (ONE transaction)
-                   PLAN             watermark_from / watermark_to -> etl_log (for step 3)
-  STEP 3  dw       READ             this batch back from staging (the plan from step 2)
-                   LOAD             dw.dim_customer / dim_product / dim_seller (new ids get a key)
-                                    dw.fact_order_items (pandas merge, -1 = Unknown)
+                   PLAN             watermark_from / watermark_to -> etl_log (for steps 3 and 4)
+  STEP 3  dim_customer / dim_product / dim_seller     one step per dimension, any order or in parallel
+                   READ             this batch back from staging (the plan from step 2)
+                   LOAD             dw.dim_<name>: new ids get a key   (ONE transaction each)
+  STEP 4  fact     READ             this batch from staging + the keys from the dims
+                   LOAD             dw.fact_order_items (pandas merge, -1 = Unknown)
                    GATE 3  dw       the FACT before the insert: row count, SUM(price), -1 keys
                                     after the insert, before commit: rows really inserted
                    WATERMARK        moves only here, when everything succeeded   (ONE transaction)
 
 Why staging is read back: each Airflow task is its own process, so the DataFrames of
-step 2 are gone in step 3. Staging is the hand-off between the two transactions.
+step 2 are gone in steps 3 and 4. Staging is the hand-off between the transactions.
+If fact fails, the new dim rows stay: harmless, the next run finds them and skips them.
 
 SQL is used only to READ (dims, staging, watermark) and to WRITE rows.
 Every lookup, check and calculation happens in pandas.
@@ -30,12 +33,13 @@ etl_log, dq_results and quarantine use a second connection (autocommit),
 so they are kept even when a step rolls back.
 
 Run (from the project root):
-    python scripts/etl_pipeline.py                         # all 3 steps, one run_id
+    python scripts/etl_pipeline.py                         # all 6 steps, one run_id
     python scripts/etl_pipeline.py --step gate1   --run-id abc
     python scripts/etl_pipeline.py --step staging --run-id abc
-    python scripts/etl_pipeline.py --step dw      --run-id abc
+    python scripts/etl_pipeline.py --step dim_customer --run-id abc     # also dim_product, dim_seller
+    python scripts/etl_pipeline.py --step fact    --run-id abc
     python scripts/etl_pipeline.py --items data/corrupted/five_bad_prices.csv
-The 3 steps of one run must share the same --run-id (Airflow passes {{ run_id }}).
+The steps of one run must share the same --run-id (Airflow passes {{ run_id }}).
 Exit code 0 = success, 1 = failed (Airflow marks the task red).
 Re-running is safe: staging is delete + insert, rows already in the fact are skipped.
 """
@@ -46,6 +50,7 @@ import sys
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
@@ -87,7 +92,7 @@ REQUIRED = {
 NUMERIC = {"items": ["order_item_id", "price", "freight_value"]}
 
 STEP_NAME = "etl_pipeline"                                    # etl_log.step_name = etl_pipeline.<step>
-STEPS = ("gate1", "staging", "dw")
+STEPS = ("gate1", "staging", "dim_customer", "dim_product", "dim_seller", "fact")
 CONTROL_KEY = os.getenv("CONTROL_KEY", "etl_pipeline")       # row in staging.etl_control
 MAX_BAD_SHARE = 0.01                                          # > 1% bad rows -> stop
 MIN_BAD_ROWS = 10    # validate.py checks the whole file (1% = ~994 rows); here Gate 2 checks
@@ -169,7 +174,7 @@ CREATE TABLE IF NOT EXISTS staging.order_items_quarantine (
 ALTER TABLE staging.order_items_quarantine
     ADD COLUMN IF NOT EXISTS shipping_limit_date TEXT;
 
--- the dimension sources step 3 reads (same shape as the course's staging tables;
+-- the dimension sources steps 3 and 4 read (same shape as the course's staging tables;
 -- created only if they do not exist yet)
 CREATE TABLE IF NOT EXISTS staging.customers (
     customer_id        TEXT,
@@ -255,7 +260,7 @@ def save_quarantine(log_conn, run_id, table, bad_raw):
 
 
 def log_run(log_conn, run_id, step, started, status, s):
-    """One etl_log row per step. For step 'staging', watermark_to is the PLAN for step 'dw'."""
+    """One etl_log row per step. For step 'staging', watermark_to is the PLAN for the dim and fact steps."""
     with log_conn.cursor() as cur:
         cur.execute("""
             INSERT INTO staging.etl_log
@@ -523,7 +528,7 @@ def load_staging_dims(cur, dims, good_orders, good_items):
 
 
 # =====================================================================
-# READ — step 3 reads this batch back from staging
+# READ — steps 3 and 4 read this batch back from staging
 # =====================================================================
 ORDER_TS_COLS = ["purchase_ts", "approved_ts", "delivered_carrier_ts",
                  "delivered_customer_ts", "estimated_delivery_ts"]
@@ -588,8 +593,7 @@ def key_has_default(cur, table, key):
 
 
 def upsert_dim(cur, table, key, natural_key, source):
-    """Insert the source rows whose natural key is not in the dim yet.
-    Returns the lookup DataFrame [natural_key, key] for the whole dim."""
+    """Insert the source rows whose natural key is not in the dim yet. Returns how many."""
     existing = read_sql(cur, f"SELECT {natural_key}, {key} FROM {table}")
     new = source[~source[natural_key].isin(existing[natural_key])]
     if not new.empty:
@@ -599,24 +603,23 @@ def upsert_dim(cur, table, key, natural_key, source):
             start = max(int(existing[key].max()) if len(existing) else 0, 0) + 1
             insert_df(cur, table, new.assign(**{key: range(start, start + len(new))}))
     log.info(f"  {table}: {len(new):,} new rows")
-    return read_sql(cur, f"SELECT {natural_key}, {key} FROM {table}")
+    return len(new)
 
 
-def load_dims(cur, dims, good_orders, good_items):
-    customers, products, sellers = dims
-    # only the dimension rows this batch needs
-    used_c = customers[customers["customer_id"].isin(good_orders["customer_id"])]
-    used_p = products[products["product_id"].isin(good_items["product_id"])]
-    used_s = sellers[sellers["seller_id"].isin(good_items["seller_id"])]
-    return {
-        "customer": upsert_dim(cur, "dw.dim_customer", "customer_key", "customer_id",
-                               used_c[STG_CUSTOMER_COLS]),
-        "product":  upsert_dim(cur, "dw.dim_product", "product_key", "product_id",
-                               used_p[DIM_PRODUCT_COLS]),
-        "seller":   upsert_dim(cur, "dw.dim_seller", "seller_key", "seller_id",
-                               used_s[STG_SELLER_COLS]),
-        "date":     read_sql(cur, "SELECT full_date, date_key FROM dw.dim_date"),
-    }
+# name -> (table, surrogate key, natural key, columns), same order as dims in read_staging
+DIMS = {
+    "customer": ("dw.dim_customer", "customer_key", "customer_id", STG_CUSTOMER_COLS),
+    "product":  ("dw.dim_product", "product_key", "product_id", DIM_PRODUCT_COLS),
+    "seller":   ("dw.dim_seller", "seller_key", "seller_id", STG_SELLER_COLS),
+}
+
+
+def read_lookups(cur):
+    """The fact step: natural key -> surrogate key, from the dims loaded in step 3."""
+    lookups = {name: read_sql(cur, f"SELECT {natural_key}, {key} FROM {table}")
+               for name, (table, key, natural_key, _) in DIMS.items()}
+    lookups["date"] = read_sql(cur, "SELECT full_date, date_key FROM dw.dim_date")
+    return lookups
 
 
 # =====================================================================
@@ -723,7 +726,7 @@ def step_staging(log_conn, conn, run_id, paths, s):
              f"{len(new_items):,} items")
     if new_orders.empty:
         s["message"] = "nothing new after the watermark"
-        return                                                    # step 3 sees rows_read = 0
+        return                                                    # steps 3 and 4 see rows_read = 0
 
     # the plan: from ALL new orders, before quarantine, so bad orders are not read again
     wm_to = new_orders["purchase_ts"].max().to_pydatetime()
@@ -745,16 +748,39 @@ def step_staging(log_conn, conn, run_id, paths, s):
 
 
 # =====================================================================
-# STEP 3 · dw — staging -> dims + fact -> Gate 3 -> watermark   (ONE transaction)
+# STEP 3 · dim_<name> — staging -> one dimension   (ONE transaction)
 # =====================================================================
-def step_dw(log_conn, conn, run_id, paths, s):
+def step_dim(name, log_conn, conn, run_id, paths, s):
+    planned_rows, wm_from, wm_to = read_plan(log_conn, run_id)
+    s["wm_from"] = s["wm_to"] = wm_from                           # only the fact step moves it
+    if planned_rows == 0:
+        s["message"] = "nothing new after the watermark"
+        return
+
+    table, key, natural_key, cols = DIMS[name]
+    log.info(f"READ staging + LOAD {table}")
+    with conn:
+        with conn.cursor() as cur:
+            _, _, dims = read_staging(cur, wm_from, wm_to)
+            source = dict(zip(DIMS, dims))[name][cols]
+            inserted = upsert_dim(cur, table, key, natural_key, source)
+    # leaving the block = COMMIT
+
+    s.update(rows_read=len(source), rows_loaded=inserted,
+             message=f"{table}: inserted={inserted} already_in_dw={len(source) - inserted}")
+
+
+# =====================================================================
+# STEP 4 · fact — staging + dims -> fact -> Gate 3 -> watermark   (ONE transaction)
+# =====================================================================
+def step_fact(log_conn, conn, run_id, paths, s):
     planned_rows, wm_from, wm_to = read_plan(log_conn, run_id)
     s["wm_from"] = s["wm_to"] = wm_from
     if planned_rows == 0:
         s["message"] = "nothing new after the watermark"
         return
 
-    log.info("READ staging + LOAD dw + GATE 3")
+    log.info("READ staging + LOAD fact + GATE 3")
     with conn:
         with conn.cursor() as cur:
             current = read_watermark(cur, lock=True)
@@ -765,13 +791,13 @@ def step_dw(log_conn, conn, run_id, paths, s):
                 raise RuntimeError(f"watermark is {current}, step 'staging' planned from "
                                    f"{wm_from}: re-run the whole DAG")
 
-            good_orders, good_items, dims = read_staging(cur, wm_from, wm_to)
+            good_orders, good_items, _ = read_staging(cur, wm_from, wm_to)
             s["rows_read"] = len(good_orders) + len(good_items)
             log.info(f"  from staging: {len(good_orders):,} orders, {len(good_items):,} items")
 
             already = inserted = 0
             if not good_orders.empty:                             # empty = all were quarantined
-                lookups = load_dims(cur, dims, good_orders, good_items)
+                lookups = read_lookups(cur)
                 fact = build_fact(good_orders, good_items, lookups)
                 gate3_dw(log_conn, run_id, fact, good_items)                     # raise -> rollback
                 already, inserted = load_fact(cur, fact)
@@ -787,12 +813,17 @@ def step_dw(log_conn, conn, run_id, paths, s):
 # =====================================================================
 # main — one step = one Airflow task
 # =====================================================================
-STEP_FUNCS = {"gate1": step_gate1, "staging": step_staging, "dw": step_dw}
+STEP_FUNCS = {
+    "gate1": step_gate1,
+    "staging": step_staging,
+    **{f"dim_{name}": partial(step_dim, name) for name in DIMS},
+    "fact": step_fact,
+}
 
 
 def to_run_id(text):
     """Airflow's run_id (scheduled__2026-12-14T00:00:00+00:00) is not a UUID.
-    Turn any text into the same UUID every time, so all 3 tasks share one run_id."""
+    Turn any text into the same UUID every time, so all tasks share one run_id."""
     if not text:
         return str(uuid.uuid4())
     try:
@@ -834,7 +865,7 @@ def run_step(step, run_id, paths):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Capstone ETL: CSV -> staging -> star schema")
     ap.add_argument("--step", choices=STEPS + ("all",), default="all")
-    ap.add_argument("--run-id", default=None, help="same value for the 3 steps of one run")
+    ap.add_argument("--run-id", default=None, help="same value for all steps of one run")
     for name, path in FILES.items():
         ap.add_argument(f"--{name}", default=path)
     a = vars(ap.parse_args())

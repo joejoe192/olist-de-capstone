@@ -1,27 +1,29 @@
 """
-olist_etl.py · Week 11 · Capstone DAG: the ETL as 3 gated Airflow tasks
+olist_etl.py · Week 11 · Capstone DAG: the ETL as gated Airflow tasks
 =========================================================================
-    gate1_raw  ->  gate2_staging  ->  gate3_dw  ->  summarize  ->  email_success
+    gate1_raw -> gate2_staging -> [load_dim_customer, load_dim_product, load_dim_seller]
+              -> gate3_fact -> summarize -> email_success
 
   gate1_raw      files exist, not empty, schema               (writes no data)
   gate2_staging  CSV -> transform -> Gate 2 -> staging        (transaction 1, commits staging)
-  gate3_dw       staging -> dims + fact -> Gate 3 -> watermark (transaction 2)
+  load_dim_*     staging -> one dimension each, in parallel   (one transaction each)
+  gate3_fact     staging + dims -> fact -> Gate 3 -> watermark (last transaction)
   summarize      reads etl_log + quarantine for this run      (rows loaded, rows quarantined)
   email_success  one email with those numbers
 
-Each gate runs scripts/etl_pipeline.py --step <step>, unchanged.
-All 3 gates pass the same {{ run_id }}; the script turns it into one UUID, so
-etl_log / dq_results / quarantine of one DAG run line up, and gate3_dw finds the
-watermark plan that gate2_staging wrote.
-If gate3_dw fails, clear only that task: staging is still there, no CSV re-read.
+Each gate and load_dim task runs scripts/etl_pipeline.py --step <step>.
+They all pass the same {{ run_id }}; the script turns it into one UUID, so
+etl_log / dq_results / quarantine of one DAG run line up, and the later tasks
+find the watermark plan that gate2_staging wrote.
+If gate3_fact fails, clear only that task: staging is still there, no CSV re-read.
 
 Retries: none. A failed DQ gate fails again on retry. gate1_raw has a commented-out
 retry for late files: turn it on for a scheduled production run.
 
 Email (smtp_default connection, e.g. Mailpit at http://localhost:8025):
-  * failure alert  every gate; the email quotes the reason the script wrote to
+  * failure alert  every task; the email quotes the reason the script wrote to
                    etl_log (e.g. "bad data: GATE 2 · staging: items 15 bad rows ...").
-                   Only the gate that failed sends it: the tasks after it are
+                   Only the task that failed sends it: the tasks after it are
                    upstream_failed, not failed.
   * success email  rows staged, quarantined, inserted into the fact.
 
@@ -53,12 +55,15 @@ SCRIPT = os.getenv("ETL_SCRIPT", "/opt/airflow/project/scripts/etl_pipeline.py")
 PROJECT = Path(SCRIPT).resolve().parents[1]      # scripts/ -> project root (cwd for --items)
 CONN = "olist_dw"
 STEP_NAME = "etl_pipeline"                       # etl_log.step_name = etl_pipeline.<step>
-STEP_OF_TASK = {"gate1_raw": "gate1", "gate2_staging": "staging", "gate3_dw": "dw"}
+DIMS = ["customer", "product", "seller"]
+STEP_OF_TASK = {"gate1_raw": "gate1", "gate2_staging": "staging",
+                **{f"load_dim_{d}": f"dim_{d}" for d in DIMS},
+                "gate3_fact": "fact"}
 
 EMAIL_TO = "team@example.com"
 EMAIL_FROM = "airflow@example.com"
 
-# what gate3_dw produces: other DAGs can use schedule=[FACT_ORDER_ITEMS]
+# what gate3_fact produces: other DAGs can use schedule=[FACT_ORDER_ITEMS]
 FACT_ORDER_ITEMS = Asset(name="olist_fact_order_items", uri="file://olist/dw/fact_order_items")
 
 # Jinja, rendered by Airflow at run time (plain strings, not f-strings: no {{{{ }}}})
@@ -136,7 +141,7 @@ with DAG(
     tags=["capstone", "olist"],
 ) as dag:
 
-    # ---- the 3 gates: the script, one step each ---------------------------------
+    # ---- the script, one step per task ---------------------------------
     gate1 = BashOperator(
         task_id="gate1_raw",
         bash_command=CMD + "gate1" + ITEMS,
@@ -150,9 +155,17 @@ with DAG(
         bash_command=CMD + "staging" + ITEMS,
         cwd=str(PROJECT), env=DB_ENV, append_env=True,
     )
+    load_dims = [
+        BashOperator(
+            task_id=f"load_dim_{d}",
+            bash_command=CMD + f"dim_{d}",                # reads staging, not the CSV files
+            cwd=str(PROJECT), env=DB_ENV, append_env=True,
+        )
+        for d in DIMS
+    ]
     gate3 = BashOperator(
-        task_id="gate3_dw",
-        bash_command=CMD + "dw",                          # reads staging, not the CSV files
+        task_id="gate3_fact",
+        bash_command=CMD + "fact",                        # reads staging, not the CSV files
         cwd=str(PROJECT), env=DB_ENV, append_env=True,
         outlets=[FACT_ORDER_ITEMS],
     )
@@ -176,7 +189,7 @@ with DAG(
                                     FROM staging.order_items_quarantine WHERE run_id = %s::uuid""",
                                  parameters=(rid,))[0]
         staged = steps.get(f"{STEP_NAME}.staging", (0, 0, ""))
-        dw = steps.get(f"{STEP_NAME}.dw", (0, 0, ""))
+        dw = steps.get(f"{STEP_NAME}.fact", (0, 0, ""))
         result = {
             "etl_run_id": rid,
             "rows_staged": staged[0] or 0,
@@ -218,4 +231,4 @@ with DAG(
         on_failure_callback=None,           # a failed email should not send an email
     )
 
-    gate1 >> gate2 >> gate3 >> summary >> email_success
+    gate1 >> gate2 >> load_dims >> gate3 >> summary >> email_success
