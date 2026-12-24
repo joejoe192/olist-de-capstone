@@ -1,18 +1,16 @@
 """Lab 2: pull 3 pages of Microsoft's GitHub repos and save them as Parquet."""
 
-from pathlib import Path
-
 import pandas as pd
 import requests
 import truststore
 
-from config import GITHUB_API_URL, GITHUB_TOKEN
+from config import GITHUB_API_URL, GITHUB_TOKEN, OUTPUT_DIR
 
 truststore.inject_into_ssl()
 
 HEADERS = {"Authorization": f"Bearer {GITHUB_TOKEN}"} if GITHUB_TOKEN else {}
 COLS = ["id", "name", "language", "stargazers_count"]
-OUT_PATH = Path("/Users/meemee.maung/olist-star-schema/data/repos_microsoft.parquet")
+OUT_PATH = OUTPUT_DIR / "repos_microsoft.parquet"
 
 
 def get_all_pages(url: str, params: dict | None = None, max_pages: int = 3) -> list[dict]:
@@ -41,6 +39,7 @@ def main() -> None:
     print(len(df))
     print(df["language"].value_counts().head())
 
+    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)  # make sure data/ exists
     df.to_parquet(OUT_PATH, index=False)
 
     check = pd.read_parquet(OUT_PATH)

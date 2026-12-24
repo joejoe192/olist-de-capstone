@@ -8,4 +8,6 @@ orders = pd.read_csv("/Users/meemeemaung/Documents/GitHub/olist-de-capstone/data
 # print(orders.isna().sum() )   # nulls per column
 # print(orders["order_status"].value_counts() )
 
-print(orders.iloc[0, 1] )                      
+print(orders.iloc[0, 1] )         
+
+orders.loc[mask, "order_id"] 

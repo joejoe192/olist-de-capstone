@@ -102,15 +102,15 @@ CREATE TABLE order_reviews (
 -- paths are relative to where you run psql, not the server.
 -- Order matters: load tables with no foreign keys first.
 -- ------------------------------------------------------------
-\copy customers           FROM 'data/raw/olist_customers_dataset.csv' CSV HEADER
-\copy geolocation          FROM 'data/raw/olist_geolocation_dataset.csv' CSV HEADER
-\copy sellers              FROM 'data/raw/olist_sellers_dataset.csv' CSV HEADER
-\copy category_translation FROM 'data/raw/product_category_name_translation.csv' CSV HEADER
-\copy products             FROM 'data/raw/olist_products_dataset.csv' CSV HEADER
-\copy orders               FROM 'data/raw/olist_orders_dataset.csv' CSV HEADER
-\copy order_items          FROM 'data/raw/olist_order_items_dataset.csv' CSV HEADER
-\copy order_payments       FROM 'data/raw/olist_order_payments_dataset.csv' CSV HEADER
-\copy order_reviews        FROM 'data/raw/olist_order_reviews_dataset.csv' WITH (FORMAT CSV,HEADER TRUE,ENCODING 'UTF8')
+\copy customers           FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_customers_dataset.csv' CSV HEADER
+\copy geolocation          FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_geolocation_dataset.csv' CSV HEADER
+\copy sellers              FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_sellers_dataset.csv' CSV HEADER
+\copy category_translation FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/product_category_name_translation.csv' CSV HEADER
+\copy products             FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_products_dataset.csv' CSV HEADER
+\copy orders               FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_orders_dataset.csv' CSV HEADER
+\copy order_items          FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_order_items_dataset.csv' CSV HEADER
+\copy order_payments       FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_order_payments_dataset.csv' CSV HEADER
+\copy order_reviews        FROM '/Users/meemeemaung/olist-de-capstone-test/data/raw/olist_order_reviews_dataset.csv' WITH (FORMAT CSV,HEADER TRUE,ENCODING 'UTF8')
 
 -- ------------------------------------------------------------
 -- Sanity check — row counts should roughly match Kaggle's listing
